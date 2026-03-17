@@ -1,0 +1,390 @@
+image: node:20
+
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+  IMAGE_NAME: $CI_REGISTRY_IMAGE/my-app
+  
+stages:
+  - branch_check
+  - security
+  # - dockerfile_scan
+  # - secret_detection
+  # - sast
+  # - sca
+  # - license_scan
+  - build
+  - security_deep
+  # - sbom
+  # - sign
+  # - verify
+  # - scan
+  - iac_plan
+  - deploy_dev
+  - deploy_preprod
+  - deploy_prod
+  
+branch_check:
+  stage: branch_check
+  image: alpine:3.19
+  tags:
+    - docker
+  script:
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        if [ "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" = "main" ] && [ "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" != "dev" ]; then
+          echo "ERROR: Only dev branch can be merged into main"
+          exit 1
+        fi
+      fi
+  rules:
+    - when: always
+
+
+dockerfile_scan:
+  stage: security
+  image: registry.gitlab.com/elvin.abbasoov-group/elvin.abbasoov-project/security-tools:latest
+  tags:
+    - docker
+  script:
+    - hadolint --failure-threshold error Dockerfile
+
+    
+
+secret_detection:
+  stage: security
+  image: registry.gitlab.com/elvin.abbasoov-group/elvin.abbasoov-project/gitleaks:latest
+  tags:
+    - docker
+  script:
+    - gitleaks detect --source . --report-format=sarif --report-path=gitleaks-raw.sarif || true
+    - |
+      node -e "
+      const fs = require('fs');
+      let raw;
+      try { raw = JSON.parse(fs.readFileSync('gitleaks-raw.sarif', 'utf8')); } catch(e) { raw = { runs: [] }; }
+      const now = new Date().toISOString().split('.')[0];
+      const vulns = [];
+      for (const run of (raw.runs || [])) {
+        for (const result of (run.results || [])) {
+          vulns.push({
+            category: 'secret_detection',
+            id: result.ruleId || 'unknown',
+            message: result.message?.text || 'Secret detected',
+            description: result.message?.text || 'Secret detected',
+            severity: 'Critical',
+            scanner: { id: 'gitleaks', name: 'Gitleaks', vendor: { name: 'Gitleaks' } },
+            location: {
+              file: result.locations?.[0]?.physicalLocation?.artifactLocation?.uri || 'unknown',
+              start_line: result.locations?.[0]?.physicalLocation?.region?.startLine || 1,
+              end_line: result.locations?.[0]?.physicalLocation?.region?.endLine || 1
+            },
+            identifiers: [{ type: 'gitleaks_rule_id', name: result.ruleId || 'unknown', value: result.ruleId || 'unknown' }]
+          });
+        }
+      }
+      const report = {
+        version: '15.0.4',
+        scan: {
+          start_time: now,
+          end_time: now,
+          scanner: { id: 'gitleaks', name: 'Gitleaks', version: '1.0.0', vendor: { name: 'Gitleaks' } },
+          analyzer: { id: 'gitleaks', name: 'Gitleaks', version: '1.0.0', vendor: { name: 'Gitleaks' } },
+          status: 'success',
+          type: 'secret_detection'
+        },
+        vulnerabilities: vulns
+      };
+      fs.writeFileSync('gl-secret-detection-report.json', JSON.stringify(report));
+      " || true
+  artifacts:
+    reports:
+      secret_detection: gl-secret-detection-report.json
+    paths:
+      - gl-secret-detection-report.json
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+semgrep-sast:
+  stage: security
+  image: returntocorp/semgrep:latest
+  tags:
+    - docker
+  script:
+    - semgrep scan --config=auto --gitlab-sast --output=gl-sast-report.json . || true
+  artifacts:
+    reports:
+      sast: gl-sast-report.json
+    paths:
+      - gl-sast-report.json
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+snyk_scan:
+  stage: security
+  image: node:20
+  tags:
+    - docker
+  script:
+    - npm install -g snyk
+    - snyk auth $SNYK_TOKEN
+    - snyk test --severity-threshold=high --json-file-output=snyk-raw.json || true
+    - |
+      node -e "
+      let raw;
+      try { raw = require('./snyk-raw.json'); } catch(e) { raw = { vulnerabilities: [] }; }
+      const now = new Date().toISOString().split('.')[0];
+      const vulns = (raw.vulnerabilities || []).map(v => ({
+        category: 'dependency_scanning',
+        id: v.id,
+        message: v.title,
+        description: v.description || v.title,
+        severity: v.severity.charAt(0).toUpperCase() + v.severity.slice(1),
+        scanner: { id: 'snyk', name: 'Snyk', vendor: { name: 'Snyk' } },
+        location: {
+          file: 'package.json',
+          dependency: { package: { name: v.moduleName }, version: v.version }
+        },
+        identifiers: [{ type: 'cve', name: v.id, value: v.id, url: 'https://snyk.io/vuln/' + v.id }]
+      }));
+      const report = {
+        version: '15.0.4',
+        scan: {
+          start_time: now,
+          end_time: now,
+          scanner: { id: 'snyk', name: 'Snyk', version: '1.0.0', vendor: { name: 'Snyk' } },
+          analyzer: { id: 'snyk', name: 'Snyk', version: '1.0.0', vendor: { name: 'Snyk' } },
+          status: 'success',
+          type: 'dependency_scanning'
+        },
+        dependency_files: [{
+          path: 'package.json',
+          package_manager: 'npm',
+          dependencies: (raw.dependencies ? Object.entries(raw.dependencies).map(([name, info]) => ({
+            package: { name },
+            version: info.version || 'unknown'
+          })) : [])
+        }],
+        vulnerabilities: vulns
+      };
+      require('fs').writeFileSync('gl-dependency-scanning-report.json', JSON.stringify(report));
+      "
+  artifacts:
+    reports:
+      dependency_scanning: gl-dependency-scanning-report.json
+    paths:
+      - gl-dependency-scanning-report.json
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+license_scan:
+  stage: security
+  image: node:20
+  tags:
+    - docker
+  script:
+    - npm install
+    - npx license-checker --json > raw-licenses.json
+    - |
+      node -e "
+      const data = require('./raw-licenses.json');
+      const result = {
+        version: '2.1',
+        licenses: Object.entries(data).map(([name, info]) => ({
+          id: info.licenses,
+          name: info.licenses,
+          url: info.licenseUrl || ''
+        })),
+        dependencies: Object.entries(data).map(([name, info]) => ({
+          name: name.split('@')[0],
+          version: name.split('@').slice(1).join('@') || 'unknown',
+          package_manager: 'npm',
+          path: info.path || '',
+          licenses: [{ id: info.licenses, name: info.licenses, url: info.licenseUrl || '' }]
+        }))
+      };
+      require('fs').writeFileSync('gl-license-scanning-report.json', JSON.stringify(result));
+      "
+  artifacts:
+    reports:
+      license_scanning: gl-license-scanning-report.json
+    paths:
+      - gl-license-scanning-report.json
+
+build:
+  stage: build
+  image: docker:24.0.5
+  tags:
+    - docker
+  services:
+    - docker:24.0.5-dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - until docker info >/dev/null 2>&1; do sleep 1; done
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin $CI_REGISTRY
+    - docker build -t $IMAGE_NAME:$CI_COMMIT_SHA .
+    - docker push $IMAGE_NAME:$CI_COMMIT_SHA
+    - DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' $IMAGE_NAME:$CI_COMMIT_SHA)
+    - echo $DIGEST > image-digest.txt
+    - cat image-digest.txt
+  artifacts:
+    paths:
+      - image-digest.txt
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+sbom:
+  stage: security_deep
+  image: docker:latest
+  services:
+    - docker:dind
+  tags:
+    - docker
+  script:
+    - docker run --rm -v "$CI_PROJECT_DIR":/project anchore/syft:latest /project -o cyclonedx-json > sbom.json
+  artifacts:
+    paths:
+      - sbom.json
+    expire_in: 1 week
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+sign:
+  stage: security_deep
+  image:
+    name: registry.gitlab.com/elvin.abbasoov-group/elvin.abbasoov-project/cosign:latest
+    entrypoint: [""]
+  tags:
+    - docker
+  variables:
+    COSIGN_EXPERIMENTAL: "1"
+  id_tokens:
+    SIGSTORE_ID_TOKEN:
+      aud:
+        - sigstore
+  script:
+    - rm -rf $HOME/.sigstore
+    - cosign login $CI_REGISTRY -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD
+    - cosign sign $IMAGE_NAME:$CI_COMMIT_SHA
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+verify:
+  stage: security_deep
+  image:
+    name: registry.gitlab.com/elvin.abbasoov-group/elvin.abbasoov-project/cosign:latest
+    entrypoint: [""]
+  tags:
+    - docker
+  script:
+    - rm -rf $HOME/.sigstore
+    - cosign login $CI_REGISTRY -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD
+    - cosign verify --certificate-oidc-issuer https://gitlab.com  --certificate-identity-regexp "https://gitlab.com/.*/.*/.gitlab-ci.yml@refs/heads/.*"  $IMAGE_NAME:$CI_COMMIT_SHA
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+container_scanning:
+  stage: security_deep
+  image: registry.gitlab.com/elvin.abbasoov-group/elvin.abbasoov-project/trivy:latest
+  tags:
+    - docker
+  services:
+    - docker:24.0.5-dind
+  script:
+    - until docker info >/dev/null 2>&1; do sleep 1; done
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin $CI_REGISTRY
+    - docker pull $IMAGE_NAME:$CI_COMMIT_SHA
+    - trivy image --format gitlab --output gl-container-scanning-report.json $IMAGE_NAME:$CI_COMMIT_SHA || true
+  artifacts:
+    reports:
+      container_scanning: gl-container-scanning-report.json
+    paths:
+      - gl-container-scanning-report.json
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+iac_plan:
+  stage: iac_plan
+  image:
+    name: hashicorp/terraform:latest
+    entrypoint: [""]
+  tags:
+    - docker
+  variables:
+    GIT_STRATEGY: clone
+  script:
+    - cd terraform
+    - terraform init
+    - terraform plan -out=tfplan
+  artifacts:
+    paths:
+      - terraform/tfplan
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+checkov:
+  stage: iac_plan
+  image:
+    name: bridgecrew/checkov:latest
+    entrypoint: [""]
+  tags:
+    - docker
+  script:
+    - checkov -d terraform/ --output cli --output junitxml --output-file-path console,checkov-report.xml
+  artifacts:
+    reports:
+      junit: checkov-report.xml
+    paths:
+      - checkov-report.xml
+    when: always
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+deploy_dev:
+  stage: deploy_dev
+  image: alpine:3.19
+  tags:
+    - docker
+  before_script:
+    - apk add --no-cache openssh-client
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - ssh-keyscan -H $VPS_IP >> ~/.ssh/known_hosts
+  script:
+    - ssh root@$VPS_IP "kubectl apply -f /root/elvin.abbasoov-project/k8s/ -n dev"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+deploy_preprod:
+  stage: deploy_preprod
+  image: alpine:3.19
+  tags:
+    - docker
+  before_script:
+    - apk add --no-cache openssh-client
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - ssh-keyscan -H $VPS_IP >> ~/.ssh/known_hosts
+  script:
+    - ssh root@$VPS_IP "kubectl apply -f /root/elvin.abbasoov-project/k8s/ -n preprod"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "preprod"'
+  when: manual
+
+deploy_prod:
+  stage: deploy_prod
+  image: bitnami/kubectl:latest
+  tags:
+    - docker
+  script:
+    - export KUBECONFIG=$KUBE_CONFIG_PROD
+    - kubectl apply -f k8s/ -n prod
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  when: manual
